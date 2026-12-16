@@ -20,7 +20,10 @@
     <path d="M0 290 L140 262 L260 285 L400 255 L520 282 L650 262 L790 290 L930 260 L1060 285 L1200 262 L1330 282 L1440 268 L1440 320 L0 320Z" fill="var(--bg)"/>
   </svg>
   <div class="wrap hero-in">
-    <a class="brand" href="./">Switchback</a>
+    <div class="topbar">
+      <a class="brand" href="./">Switchback</a>
+      <button type="button" class="saved-btn" id="savedBtn"><svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21s-7.5-4.6-9.6-9.2C.9 8.4 3 4.5 6.7 4.5c2.2 0 3.6 1.2 5.3 3.2 1.7-2 3.1-3.2 5.3-3.2 3.7 0 5.8 3.9 4.3 7.3C19.5 16.4 12 21 12 21z"/></svg>My wish list <b id="nSaved">0</b></button>
+    </div>
     <h1>Find your next hike, in any state</h1>
     <p class="lede">Pick a state and a starting city. Every trail links back to that state's official parks site, with a packing list for a day hike or a backpacking trip and a map you can take offline.</p>
 
@@ -101,7 +104,7 @@
   <ol class="steps">
     <li><b>Search</b><span>Choose a state and city. Trails are pulled live from OpenStreetMap, and each one is matched to the park it sits in.</span></li>
     <li><b>Filter</b><span>Narrow by difficulty, round-trip length and straight-line distance from your city. Day hikes and backpacking trips get separate lists.</span></li>
-    <li><b>Go</b><span>Open a trail for its interactive map, elevation profile and packing list, then download a printable map and GPX for use on the trail.</span></li>
+    <li><b>Go</b><span>Open a trail for photos, its interactive map, campsites for backpackers and a packing list. Save it to your wish list, then download a printable map and GPX for the trail.</span></li>
   </ol>
   <details class="sites">
     <summary>Official state park websites</summary>
@@ -110,6 +113,19 @@
 </section>
 
 <dialog id="detail" aria-labelledby="dTitle"></dialog>
+<dialog id="savedDlg" aria-labelledby="sTitle">
+  <div class="d-head">
+    <div><p class="d-park">Saved in this browser</p><h2 id="sTitle">My hike wish list</h2></div>
+    <button class="x" type="button" data-close aria-label="Close">×</button>
+  </div>
+  <div class="s-body">
+    <div class="tabs" role="tablist">
+      <button role="tab" data-stab="want" aria-selected="true">Want to do <b id="nWant">0</b></button>
+      <button role="tab" data-stab="done" aria-selected="false">Done <b id="nDone">0</b></button>
+    </div>
+    <ol class="cards slist" id="slist"></ol>
+  </div>
+</dialog>
 <div id="printSheet"></div>
 
 <footer class="foot">

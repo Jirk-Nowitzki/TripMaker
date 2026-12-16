@@ -127,7 +127,12 @@ function overpassQuery(lat, lon, r) {
   way["leisure"~"^(nature_reserve|park)$"]["name"]${a};
   relation["leisure"~"^(nature_reserve|park)$"]["name"]${a};
 )->.p;
-.p out tags bb;`;
+.p out tags bb;
+(
+  nwr["tourism"~"^(camp_site|camp_pitch|wilderness_hut|alpine_hut)$"]${a};
+  nwr["amenity"="shelter"]["shelter_type"~"^(lean_to|basic_hut)$"]${a};
+)->.c;
+.c out center tags;`;
 }
 
 async function fetchTrails(lat, lon, r) {
@@ -196,9 +201,14 @@ function resample(pts, k) {
 }
 
 function buildTrails(elements, origin) {
-  const areas = [], rels = [], ways = [];
+  const areas = [], rels = [], ways = [], camps = [];
   for (const e of elements) {
     const t = e.tags || {};
+    if (campKind(t)) {
+      const lat = e.lat ?? e.center?.lat, lon = e.lon ?? e.center?.lon;
+      if (lat != null) camps.push({ id: e.type[0] + e.id, osm: `${e.type}/${e.id}`, p: [lat, lon], tags: t });
+      continue;
+    }
     if (e.type === 'relation' && (t.route === 'hiking' || t.route === 'foot')) rels.push(e);
     else if (e.type === 'way' && t.highway && e.geometry) ways.push(e);
     else if (e.bounds && t.name) {
@@ -273,7 +283,8 @@ function buildTrails(elements, origin) {
     out.push({
       id: r.id, osm: r.osm, name: r.name, tags: r.tags, lines, lenM, loop,
       rtM: loop ? lenM : lenM * 2, distM, head, bbox: [[minLat, minLon], [maxLat, maxLon]],
-      park, statePark, long, elev: null, profile: null
+      park, statePark, long, elev: null, profile: null,
+      camps: nearCamps(camps, lines, [[minLat, minLon], [maxLat, maxLon]]), st: S.state?.code, originLabel: S.originLabel
     });
   }
   // dedupe identical names that overlap heavily (e.g. relation + stray way)
@@ -284,8 +295,143 @@ function buildTrails(elements, origin) {
   });
 }
 
+/* ================= campsites ================= */
+const CAMP_TYPES = { backcountry: 'Backcountry campsite', campground: 'Campground', pitch: 'Tent site', hut: 'Wilderness hut', alpine: 'Mountain hut', shelter: 'Trail shelter' };
+function campKind(t) {
+  if (t.tourism === 'camp_site') return t.backcountry === 'yes' || t.camp_site === 'basic' ? 'backcountry' : 'campground';
+  if (t.tourism === 'camp_pitch') return 'pitch';
+  if (t.tourism === 'wilderness_hut') return 'hut';
+  if (t.tourism === 'alpine_hut') return 'alpine';
+  if (t.amenity === 'shelter' && /^(lean_to|basic_hut)$/.test(t.shelter_type || '')) return 'shelter';
+  return '';
+}
+const CAMP_TAGS = ['name', 'fee', 'reservation', 'capacity', 'drinking_water', 'toilets', 'website', 'operator', 'fireplace', 'access', 'tents', 'backcountry'];
+function nearCamps(camps, lines, bb) {
+  const pad = 0.012, out = [], main = lines[0].pts;
+  for (const c of camps) {
+    const [la, lo] = c.p;
+    if (la < bb[0][0] - pad || la > bb[1][0] + pad || lo < bb[0][1] - pad * 1.4 || lo > bb[1][1] + pad * 1.4) continue;
+    let off = Infinity;
+    for (const l of lines) for (const q of l.pts) { const d = hav(c.p, q); if (d < off) off = d; }
+    if (off > 800) continue;
+    let acc = 0, best = Infinity, at = 0;
+    for (let i = 0; i < main.length; i++) { if (i) acc += hav(main[i - 1], main[i]); const d = hav(c.p, main[i]); if (d < best) { best = d; at = acc; } }
+    const tags = {}; CAMP_TAGS.forEach(k => { if (c.tags[k]) tags[k] = c.tags[k]; });
+    out.push({ id: c.id, osm: c.osm, p: c.p, kind: campKind(c.tags), tags, offM: Math.round(off), atM: best <= 1000 ? Math.round(at) : null });
+  }
+  return out.sort((a, b) => (a.atM ?? 1e12) - (b.atM ?? 1e12));
+}
+const campName = c => c.tags.name || CAMP_TYPES[c.kind] || 'Campsite';
+function campPlan(t) {
+  const camps = (t.camps || []).filter(c => c.atM != null); if (!camps.length) return [];
+  const n = nights(t), L = t.lines[0].len, plan = [];
+  for (let k = 1; k <= n; k++) {
+    const p = k * t.rtM / (n + 1);
+    const along = (t.loop ? p : (p <= t.lenM ? p : 2 * t.lenM - p)) * L / t.lenM;
+    const used = new Set(plan.map(x => x.camp.id));
+    const pick = camps.slice().sort((a, b) => (used.has(a.id) - used.has(b.id)) || Math.abs(a.atM - along) - Math.abs(b.atM - along))[0];
+    plan.push({ night: k, camp: pick, targetM: along });
+  }
+  return plan;
+}
+function campAmenities(c) {
+  const t = c.tags, a = [];
+  if (t.reservation === 'required') a.push('Reservation required'); else if (t.reservation === 'no') a.push('First come, first served');
+  if (t.fee === 'yes') a.push('Fee'); else if (t.fee === 'no') a.push('Free');
+  if (t.drinking_water === 'yes') a.push('Water'); else if (t.drinking_water === 'no') a.push('No water');
+  if (t.toilets === 'yes') a.push('Toilets');
+  if (t.fireplace === 'yes') a.push('Fire ring');
+  if (t.capacity) a.push(`${t.capacity} sites`);
+  if (t.access === 'private' || t.access === 'no') a.push('Private');
+  return a;
+}
+const TENT_SVG = '<svg width="26" height="24" viewBox="0 0 26 24" aria-hidden="true"><path d="M13 2 L24 22 H2Z" fill="#e8742a" stroke="#fff" stroke-width="2.5" stroke-linejoin="round"/><path d="M13 10 L17 22 H9Z" fill="#fff"/></svg>';
+
+/* ================= wish list ================= */
+const SAVED_KEY = 'hf:saved';
+const getSaved = () => { const v = store.get(SAVED_KEY, []); return Array.isArray(v) ? v : []; };
+const isSaved = id => getSaved().some(x => x.id === id);
+function snapshot(t) {
+  const total = t.lines.reduce((n, l) => n + l.pts.length, 0), step = Math.max(1, Math.ceil(total / 800));
+  const thin = pts => pts.filter((_, i) => i % step === 0 || i === pts.length - 1).map(p => [+p[0].toFixed(5), +p[1].toFixed(5)]);
+  return {
+    id: t.id, osm: t.osm, name: t.name,
+    tags: { sac_scale: t.tags.sac_scale, network: t.tags.network, wikimedia_commons: t.tags.wikimedia_commons },
+    lines: t.lines.map(l => ({ pts: thin(l.pts), len: l.len })), lenM: t.lenM, loop: t.loop, rtM: t.rtM, distM: t.distM,
+    head: t.head, bbox: t.bbox, park: t.park, statePark: t.statePark, long: t.long, elev: t.elev,
+    camps: t.camps || [], st: t.st, originLabel: t.originLabel
+  };
+}
+function savedTrail(id) { const x = getSaved().find(v => v.id === id); return x ? Object.assign({ profile: null }, x.trail) : null; }
+function toggleSave(id) {
+  const list = getSaved(), i = list.findIndex(x => x.id === id);
+  if (i >= 0) list.splice(i, 1);
+  else {
+    const t = S.byId.get(id) || (S.sel && S.sel.id === id ? S.sel : null); if (!t) return;
+    list.unshift({ id, status: 'want', note: '', savedAt: Date.now(), trail: snapshot(t) });
+  }
+  store.set(SAVED_KEY, list); syncSaved();
+}
+function updateSaved(id, fn) {
+  const list = getSaved(), x = list.find(v => v.id === id); if (!x) return;
+  fn(x); store.set(SAVED_KEY, list);
+}
+const saveBtn = t => { const on = isSaved(t.id); return `<button type="button" class="save" data-save="${esc(t.id)}" aria-pressed="${on}" aria-label="Save ${esc(t.name)} to wish list"><svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21s-7.5-4.6-9.6-9.2C.9 8.4 3 4.5 6.7 4.5c2.2 0 3.6 1.2 5.3 3.2 1.7-2 3.1-3.2 5.3-3.2 3.7 0 5.8 3.9 4.3 7.3C19.5 16.4 12 21 12 21z"/></svg><span>${on ? 'Saved' : 'Save'}</span></button>`; };
+function syncSaved() {
+  const list = getSaved();
+  $('#nSaved').textContent = list.filter(x => x.status !== 'done').length;
+  document.querySelectorAll('[data-save]').forEach(b => {
+    const on = list.some(x => x.id === b.dataset.save);
+    b.setAttribute('aria-pressed', String(on)); b.querySelector('span').textContent = on ? 'Saved' : 'Save';
+  });
+  if (sdlg.open) renderSaved();
+}
+const sdlg = $('#savedDlg');
+let sTab = 'want';
+function renderSaved() {
+  const list = getSaved();
+  $('#nWant').textContent = list.filter(x => x.status !== 'done').length;
+  $('#nDone').textContent = list.filter(x => x.status === 'done').length;
+  sdlg.querySelectorAll('[data-stab]').forEach(b => b.setAttribute('aria-selected', String(b.dataset.stab === sTab)));
+  const items = list.filter(x => (x.status === 'done') === (sTab === 'done'));
+  if (!items.length) {
+    $('#slist').innerHTML = `<li class="empty">${sTab === 'done' ? 'Hikes you mark as done will show up here.' : 'No saved hikes yet. Press Save on any trail to add it to your wish list.'}</li>`;
+    return;
+  }
+  $('#slist').innerHTML = items.map(x => {
+    const t = Object.assign({ profile: null }, x.trail), d = difficulty(t), st = stOf(t), g = gainFt(t);
+    const when = new Date(x.status === 'done' && x.doneAt ? x.doneAt : x.savedAt).toLocaleDateString();
+    return `<li class="card sitem d-${d}"><i class="strip"></i><div class="body">
+      <div class="ctop"><h3>${esc(t.name)}</h3><span class="dl">${d}</span></div>
+      <div class="park">${esc([t.park, st ? st.name : ''].filter(Boolean).join(' · '))} · ${x.status === 'done' ? 'done' : 'saved'} ${esc(when)}</div>
+      <div class="facts"><span>${fmtMi(t.rtM)} ${t.loop ? 'loop' : 'round trip'}</span>${g != null ? `<span>↑ ${g.toLocaleString()} ft</span>` : ''}<span>${(t.camps || []).length} campsite${(t.camps || []).length === 1 ? '' : 's'} nearby</span></div>
+      <label class="nlabel">Notes<textarea data-note="${esc(x.id)}" rows="2" maxlength="1000" placeholder="Dates, who's coming, permits to get">${esc(x.note || '')}</textarea></label>
+      <div class="sbtns">
+        <button type="button" class="primary sm" data-sopen="${esc(x.id)}">Open trail</button>
+        <button type="button" class="ghost sm" data-sstatus="${esc(x.id)}">${x.status === 'done' ? 'Move back to want to do' : 'Mark as done'}</button>
+        <button type="button" class="link" data-sremove="${esc(x.id)}">Remove</button>
+      </div></div></li>`;
+  }).join('');
+}
+$('#savedBtn').addEventListener('click', () => { renderSaved(); sdlg.showModal(); });
+sdlg.addEventListener('click', e => {
+  if (e.target === sdlg || e.target.closest('[data-close]')) { sdlg.close(); return; }
+  const tb = e.target.closest('[data-stab]'); if (tb) { sTab = tb.dataset.stab; renderSaved(); return; }
+  const o = e.target.closest('[data-sopen]');
+  if (o) { const t = S.byId.get(o.dataset.sopen) || savedTrail(o.dataset.sopen); sdlg.close(); if (t) openDetail(t); return; }
+  const stb = e.target.closest('[data-sstatus]');
+  if (stb) { updateSaved(stb.dataset.sstatus, x => { x.status = x.status === 'done' ? 'want' : 'done'; x.doneAt = Date.now(); }); syncSaved(); return; }
+  const rm = e.target.closest('[data-sremove]');
+  if (rm) { toggleSave(rm.dataset.sremove); }
+});
+sdlg.addEventListener('input', e => {
+  const ta = e.target.closest('[data-note]'); if (!ta) return;
+  updateSaved(ta.dataset.note, x => { x.note = ta.value; });
+});
+
 /* ================= difficulty & estimates ================= */
 const rtMi = t => mi(t.rtM);
+const stOf = t => STATES.find(x => x.code === t.st) || S.state || STATES[0];
 const gainFt = t => t.elev ? t.elev.gain : null;
 function difficulty(t) {
   const m = rtMi(t), g = t.elev ? t.elev.gain : m * 150;
@@ -467,13 +613,14 @@ function cardHTML(t) {
   return `<li class="card d-${d}" tabindex="0" data-id="${esc(t.id)}">
     <i class="strip"></i>
     <div class="body">
-      <h3>${esc(t.name)}</h3>
+      <div class="ctop"><h3>${esc(t.name)}</h3>${saveBtn(t)}</div>
       <div class="park">${parkLine} · ${fmtMi(t.distM)} from ${esc(S.originLabel.split(',')[0])}</div>
       <div class="facts">
         <span class="dl">${d}</span>
         <span>${fmtMi(t.rtM)} ${t.loop ? 'loop' : 'round trip'}</span>
         <span>${g == null ? '<span class="est">climb loading…</span>' : '↑ ' + g.toLocaleString() + ' ft'}</span>
         <span>${S.tab === 'back' ? '~' + nights(t) + ' night' + (nights(t) > 1 ? 's' : '') : '~' + fmtHrs(hours(t))}</span>
+        ${S.tab === 'back' ? `<span>${t.camps.length ? `${t.camps.length} campsite${t.camps.length > 1 ? 's' : ''} nearby` : 'no mapped campsites'}</span>` : ''}
         ${t.long ? '<span class="est">section of a long-distance trail</span>' : ''}
       </div>
     </div>
@@ -509,8 +656,8 @@ function render(fit) {
   queueElev(list);
 }
 
-$('#cards').addEventListener('click', e => { const c = e.target.closest('.card'); if (c) openDetail(c.dataset.id); });
-$('#cards').addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { const c = e.target.closest('.card'); if (c) { e.preventDefault(); openDetail(c.dataset.id); } } });
+$('#cards').addEventListener('click', e => { const sb = e.target.closest('[data-save]'); if (sb) { toggleSave(sb.dataset.save); return; } const c = e.target.closest('.card'); if (c) openDetail(c.dataset.id); });
+$('#cards').addEventListener('keydown', e => { if (e.target.closest('button')) return; if (e.key === 'Enter' || e.key === ' ') { const c = e.target.closest('.card'); if (c) { e.preventDefault(); openDetail(c.dataset.id); } } });
 $('#cards').addEventListener('mouseover', e => {
   const c = e.target.closest('.card'); const t = c && S.byId.get(c.dataset.id);
   S.trails.forEach(x => x.layer && x._hl && (x.layer.setStyle({ weight: 4 }), x._hl = false));
@@ -546,7 +693,7 @@ const COLD = ['AK', 'ME', 'VT', 'NH', 'NY', 'MA', 'CT', 'RI', 'PA', 'NJ', 'MI', 
 const GROUP_ORDER = ['Pack', 'Water & food', 'Sleep', 'Kitchen', 'Navigation', 'Safety', 'Clothing', 'Camp', 'For this trail', 'Paperwork', 'My items'];
 
 function gearList(t, trip) {
-  const st = S.state?.code || '', m = rtMi(t), g = gainFt(t), hrs = hours(t);
+  const st = t.st || S.state?.code || '', m = rtMi(t), g = gainFt(t), hrs = hours(t);
   const month = new Date().getMonth(), winter = month >= 10 || month <= 2, summer = month >= 5 && month <= 8;
   const desert = DESERT.includes(st) || (summer && ['TX', 'CA', 'OK'].includes(st));
   const items = [];
@@ -568,7 +715,7 @@ function gearList(t, trip) {
     add('Water & food', `${n} dinners, ${n} breakfasts, ${days} days of lunch and snacks`, `${n} night${n > 1 ? 's' : ''} for ${fmtMi(t.rtM)} at about 10 mi a day, plus a spare meal`);
     add('Water & food', 'Water filter or purification');
     add('Water & food', `${desert ? '4–6' : '2–3'} L water capacity`);
-    add('Kitchen', CANISTER.includes(st) ? 'Bear-resistant canister' : 'Bear hang kit or odor-proof food bag', CANISTER.includes(st) ? 'required in parts of ' + S.state.name + '; check the park rules' : 'store food away from camp');
+    add('Kitchen', CANISTER.includes(st) ? 'Bear-resistant canister' : 'Bear hang kit or odor-proof food bag', CANISTER.includes(st) ? 'required in parts of ' + stOf(t).name + '; check the park rules' : 'store food away from camp');
     add('Camp', 'Trowel, toilet paper and waste bags', 'pack out what you bring');
     add('Camp', 'Camp shoes');
     add('Camp', 'Trash bag');
@@ -610,17 +757,30 @@ function gearList(t, trip) {
 
 /* ================= detail view ================= */
 const dlg = $('#detail');
-function openDetail(id) {
-  const t = S.byId.get(id); if (!t) return;
+function openDetail(ref) {
+  const t = typeof ref === 'string' ? (S.byId.get(ref) || savedTrail(ref)) : ref; if (!t) return;
+  if (dlg.open) dlg.close();
   S.sel = t; S.trip = S.tab === 'back' && isBack(t) ? 'back' : isDay(t) ? 'day' : 'back';
-  const st = S.state;
+  const st = stOf(t);
   const parkQ = encodeURIComponent(`${t.park || t.name} site:${new URL(st.site).hostname}`);
   dlg.innerHTML = `
     <div class="d-head">
       <div><p class="d-park">${esc(t.park || 'Public trail')}${t.statePark ? ' · state land' : ''} · ${esc(st.name)}</p><h2 id="dTitle">${esc(t.name)}</h2></div>
-      <button class="x" type="button" data-close aria-label="Close">×</button>
+      <div class="d-actions">${saveBtn(t)}<button class="x" type="button" data-close aria-label="Close">×</button></div>
     </div>
     <dl class="d-stats" id="dStats"></dl>
+    <section class="photos" aria-labelledby="phTitle">
+      <div class="ph-head"><h3 id="phTitle">Photos</h3>
+        <div class="ph-nav"><button type="button" class="pn" data-ph="-1" aria-label="Previous photos">‹</button><button type="button" class="pn" data-ph="1" aria-label="Next photos">›</button></div></div>
+      <div class="ph-row" id="phRow" tabindex="0" aria-label="Trail photos"><p class="note">Looking for photos taken near this trail…</p></div>
+      <p class="note" id="phNote"></p>
+    </section>
+    <div class="lightbox" id="lb" hidden>
+      <button type="button" class="x lbx" data-lbclose aria-label="Close photo">×</button>
+      <button type="button" class="lbn" data-lbstep="-1" aria-label="Previous photo">‹</button>
+      <figure><img id="lbImg" alt=""><figcaption id="lbCap"></figcaption></figure>
+      <button type="button" class="lbn" data-lbstep="1" aria-label="Next photo">›</button>
+    </div>
     <div class="d-grid">
       <div>
         <div class="seg" id="layerSeg" role="group" aria-label="Map style">
@@ -650,6 +810,10 @@ function openDetail(id) {
           <div id="gearList"></div>
           <form class="add" id="addItem"><input id="addTxt" placeholder="Add your own item" aria-label="Add your own item"><button>Add</button></form>
         </section>
+        <section class="camps" id="campSec">
+          <h3>Where to camp</h3>
+          <div id="campList"></div>
+        </section>
         <section class="links">
           <h3>Official info</h3>
           <ul>
@@ -663,9 +827,10 @@ function openDetail(id) {
       </div>
     </div>`;
   dlg.showModal();
-  renderStats(); renderGear(); drawProfile();
+  renderStats(); renderGear(); drawProfile(); renderCamps();
   initDetailMap(t);
   loadDetailElev(t);
+  renderPhotos(t);
 }
 
 function renderStats() {
@@ -676,7 +841,7 @@ function renderStats() {
     ['Climb', g == null ? '…' : g.toLocaleString() + ' ft', 'total gain'],
     ['Difficulty', `<span style="color:${d === 'Hard' ? 'inherit' : COLORS[d]}">${d}</span>`, t.elev ? '' : 'estimated'],
     S.trip === 'day' ? ['Time', '~' + fmtHrs(hours(t)), 'moving time'] : ['Trip', `${nights(t)} night${nights(t) > 1 ? 's' : ''}`, 'at ~10 mi/day'],
-    ['From start', fmtMi(t.distM), 'straight line'],
+    [`From ${esc((t.originLabel || 'start').split(',')[0])}`, fmtMi(t.distM), 'straight line'],
     t.elev ? ['High point', t.elev.hiFt.toLocaleString() + ' ft', ''] : null
   ].filter(Boolean);
   $('#dStats').innerHTML = rows.map(([k, v, s]) => `<div><dt>${k}</dt><dd>${v} ${s ? `<small>${s}</small>` : ''}</dd></div>`).join('');
@@ -699,13 +864,20 @@ function renderGear() {
 
 dlg.addEventListener('click', e => {
   if (e.target === dlg || e.target.closest('[data-close]')) { dlg.close(); return; }
+  const sv = e.target.closest('[data-save]'); if (sv) { toggleSave(sv.dataset.save); return; }
+  const ph = e.target.closest('[data-ph]'); if (ph) { const r = $('#phRow'); r.scrollBy({ left: +ph.dataset.ph * r.clientWidth * 0.8, behavior: 'smooth' }); return; }
+  const lbo = e.target.closest('[data-lb]'); if (lbo) { openLightbox(+lbo.dataset.lb); return; }
+  if (e.target.closest('[data-lbclose]') || e.target.id === 'lb') { closeLightbox(); return; }
+  const lbs = e.target.closest('[data-lbstep]'); if (lbs) { openLightbox(S.lbIdx + +lbs.dataset.lbstep); return; }
+  const cb = e.target.closest('[data-camp]');
+  if (cb) { const m = S.campMarkers?.get(cb.dataset.camp); if (m && S.dMap) { if (!S.dMap.hasLayer(S.campLayer)) S.campLayer.addTo(S.dMap); S.dMap.setView(m.getLatLng(), 16); m.openPopup(); $('#dMap').scrollIntoView({ block: 'center' }); } return; }
   const lb = e.target.closest('[data-layer]');
   if (lb) { setDetailLayer(lb.dataset.layer); return; }
   const tb = e.target.closest('[data-trip]');
   if (tb) {
     S.trip = tb.dataset.trip;
     dlg.querySelectorAll('[data-trip]').forEach(b => b.setAttribute('aria-pressed', String(b === tb)));
-    renderStats(); renderGear(); return;
+    renderStats(); renderGear(); renderCamps(); return;
   }
   const rm = e.target.closest('[data-rm]');
   if (rm) {
@@ -733,7 +905,101 @@ dlg.addEventListener('submit', e => {
   s.custom.push({ id: 'c-' + Date.now().toString(36), label: v.slice(0, 120) }); store.set(k, s);
   renderGear(); $('#addTxt').focus();
 });
-dlg.addEventListener('close', () => { if (S.dMap) { S.dMap.remove(); S.dMap = null; } S.sel = null; });
+dlg.addEventListener('close', () => { if (S.dMap) { S.dMap.remove(); S.dMap = null; } S.sel = null; S.photos = []; });
+dlg.addEventListener('cancel', e => { if (!$('#lb')?.hidden) { e.preventDefault(); closeLightbox(); } });
+dlg.addEventListener('keydown', e => {
+  if ($('#lb')?.hidden !== false) return;
+  if (e.key === 'ArrowLeft') openLightbox(S.lbIdx - 1);
+  else if (e.key === 'ArrowRight') openLightbox(S.lbIdx + 1);
+});
+
+/* ---------- photos (Wikimedia Commons, geotagged near the trail) ---------- */
+const COMMONS = 'https://commons.wikimedia.org/w/api.php';
+const photoCache = new Map();
+const plain = h => h ? (new DOMParser().parseFromString(String(h), 'text/html').body.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 140) : '';
+async function loadPhotos(t) {
+  if (photoCache.has(t.id)) return photoCache.get(t.id);
+  const main = t.lines[0].pts;
+  const centers = [t.head, main[Math.floor(main.length / 2)], main[main.length - 1]].filter((p, i, a) => a.findIndex(q => hav(p, q) < 2500) === i);
+  const base = { action: 'query', format: 'json', origin: '*', prop: 'imageinfo|coordinates', iiprop: 'url|extmetadata|size|mime', iiurlwidth: '900', iiextmetadatafilter: 'Artist|LicenseShortName|ObjectName' };
+  const seen = new Map();
+  const add = pages => { for (const p of Object.values(pages || {})) if (!seen.has(p.pageid)) seen.set(p.pageid, p); };
+  const wc = t.tags?.wikimedia_commons;
+  const jobs = centers.map(c => getJSON(COMMONS + '?' + new URLSearchParams({ ...base, generator: 'geosearch', ggsnamespace: '6', ggscoord: `${c[0].toFixed(5)}|${c[1].toFixed(5)}`, ggsradius: '6000', ggslimit: '50' })).then(r => add(r.query?.pages)));
+  if (wc && /^File:/i.test(wc)) jobs.push(getJSON(COMMONS + '?' + new URLSearchParams({ ...base, titles: wc })).then(r => add(r.query?.pages)));
+  const done = await Promise.allSettled(jobs);
+  if (done.every(d => d.status === 'rejected')) throw new Error('photos');
+  const BAD = /\b(map|maps|karte|logo|diagram|chart|locator|seal|flag|coat of arms|screenshot|document|scan|plaque text|aerial chart)\b/i;
+  const pts = t.lines.flatMap(l => l.pts), step = Math.max(1, Math.floor(pts.length / 300));
+  const out = [];
+  for (const p of seen.values()) {
+    const ii = p.imageinfo?.[0];
+    if (!ii || !/jpeg|webp/.test(ii.mime || '') || BAD.test(p.title) || (ii.width || 0) < 500) continue;
+    const c = p.coordinates?.[0];
+    let off = Infinity;
+    if (c) { for (let i = 0; i < pts.length; i += step) off = Math.min(off, hav([c.lat, c.lon], pts[i])); }
+    else if (p.title === wc) off = 0; else continue;
+    if (off > 5000) continue;
+    const md = ii.extmetadata || {};
+    out.push({
+      src: ii.thumburl || ii.url,
+      big: ii.thumburl && ii.width > 1800 ? ii.thumburl.replace(/\/\d+px-/, '/1600px-') : ii.url,
+      page: ii.descriptionurl, title: plain(md.ObjectName?.value) || p.title.replace(/^File:/i, '').replace(/\.[a-z]+$/i, ''),
+      artist: plain(md.Artist?.value), lic: plain(md.LicenseShortName?.value), offM: off
+    });
+  }
+  const res = out.sort((a, b) => a.offM - b.offM).slice(0, 10);
+  photoCache.set(t.id, res);
+  return res;
+}
+async function renderPhotos(t) {
+  let ph = null;
+  try { ph = await loadPhotos(t); } catch { ph = null; }
+  if (S.sel !== t) return;
+  const q = encodeURIComponent(`${t.name} ${t.park || ''} ${stOf(t).name}`.replace(/\s+/g, ' '));
+  const web = `<a href="https://www.google.com/search?tbm=isch&q=${q}" target="_blank" rel="noopener">search the web for photos</a>`;
+  S.photos = ph || [];
+  if (!S.photos.length) {
+    $('#phRow').innerHTML = `<p class="note">${ph ? 'No photos were found near this trail on Wikimedia Commons.' : 'Photos could not be loaded right now.'} You can ${web}.</p>`;
+    $('#phNote').textContent = ''; return;
+  }
+  $('#phRow').innerHTML = S.photos.map((p, i) => `<figure class="ph"><button type="button" data-lb="${i}" aria-label="Enlarge photo ${i + 1}: ${esc(p.title)}"><img src="${esc(p.src)}" alt="${esc(p.title)}" loading="lazy"></button><figcaption>${p.offM < 160 ? 'On the trail' : esc(fmtMi(p.offM)) + ' from trail'}${p.artist ? ' · ' + esc(p.artist) : ''}</figcaption></figure>`).join('');
+  $('#phNote').innerHTML = `${S.photos.length} photo${S.photos.length > 1 ? 's' : ''} taken near this trail, from Wikimedia Commons, closest first. Some may show nearby views rather than the trail itself. Or ${web}.`;
+}
+function openLightbox(i) {
+  const n = S.photos?.length || 0; if (!n) return;
+  S.lbIdx = (i + n) % n; const p = S.photos[S.lbIdx];
+  $('#lbImg').src = p.big; $('#lbImg').alt = p.title;
+  $('#lbCap').innerHTML = `${esc(p.title)}${p.artist ? ' · ' + esc(p.artist) : ''}${p.lic ? ' · ' + esc(p.lic) : ''} · <a href="${esc(p.page)}" target="_blank" rel="noopener">Source</a> · ${S.lbIdx + 1} of ${n}`;
+  const lb = $('#lb'); const wasHidden = lb.hidden; lb.hidden = false;
+  if (wasHidden) { S.lbReturn = document.activeElement; lb.querySelector('.lbx').focus(); }
+}
+function closeLightbox() { const lb = $('#lb'); if (!lb || lb.hidden) return; lb.hidden = true; $('#lbImg').removeAttribute('src'); S.lbReturn?.focus?.(); }
+
+/* ---------- campsites ---------- */
+function renderCamps() {
+  const t = S.sel, sec = $('#campSec'); if (!t || !sec) return;
+  const back = S.trip === 'back';
+  sec.hidden = !back;
+  if (S.dMap && S.campLayer) { if (back) S.campLayer.addTo(S.dMap); else S.dMap.removeLayer(S.campLayer); }
+  if (!back) return;
+  const camps = t.camps || [], plan = campPlan(t), st = stOf(t);
+  const rules = `Where dispersed camping is allowed, camp at least 200 ft (about 70 steps) from water, trails and other campers, and reuse existing sites. Rules vary by park: check the <a href="${esc(st.site)}" target="_blank" rel="noopener">${esc(st.name)} state parks site</a> for permits and reservations.`;
+  if (!camps.length) {
+    $('#campList').innerHTML = `<p class="gear-meta">No campsites, shelters or huts are mapped within half a mile of this trail. Many parks only allow camping in designated sites, so check before you plan an overnight here.</p><p class="note">${rules}</p>`;
+    return;
+  }
+  const off = c => c.offM < 60 ? 'on the trail' : `${fmtMi(c.offM)} off trail`;
+  const where = c => c.atM != null ? `mile ${mi(c.atM).toFixed(1)}` : '';
+  $('#campList').innerHTML = `
+    ${plan.length ? `<div class="plan"><h4>Suggested stops for ${nights(t)} night${nights(t) > 1 ? 's' : ''}</h4><ol>${plan.map(x => `<li><b>Night ${x.night}:</b> ${esc(campName(x.camp))} <span>${where(x.camp)}${Math.abs(x.camp.atM - x.targetM) > 3 * M_PER_MI ? ' · farther from an even split than ideal' : ''}</span></li>`).join('')}</ol></div>` : ''}
+    <p class="gear-meta">${camps.length} place${camps.length > 1 ? 's' : ''} to camp within half a mile of the trail. Miles are from the trailhead along the main route. Tap one to see it on the map.</p>
+    <ul class="clist">${camps.map(c => {
+      const am = campAmenities(c);
+      return `<li><button type="button" data-camp="${esc(c.id)}"><span class="tent">${TENT_SVG}</span><span><b>${esc(campName(c))}</b><small>${esc([c.tags.name ? CAMP_TYPES[c.kind] : '', where(c), off(c)].filter(Boolean).join(' · '))}</small>${am.length ? `<small class="amen">${esc(am.join(' · '))}</small>` : ''}</span></button>${c.tags.website && /^https?:\/\//.test(c.tags.website) ? `<a href="${esc(c.tags.website)}" target="_blank" rel="noopener">Website</a>` : ''}</li>`;
+    }).join('')}</ul>
+    <p class="note">${rules}</p>`;
+}
 
 function initDetailMap(t) {
   S.dMap = L.map('dMap', { zoomControl: true });
@@ -747,6 +1013,14 @@ function initDetailMap(t) {
   mileMarks(t).forEach(([p, n]) => L.marker(p, { icon: L.divIcon({ className: '', html: `<div class="mile" style="width:22px;height:22px">${n}</div>`, iconSize: [22, 22] }), title: `Mile ${n}`, keyboard: false }).addTo(all));
   L.marker(t.head, { icon: L.divIcon({ className: '', html: '<div class="pin th" style="width:30px;height:30px">TH</div>', iconSize: [30, 30] }), title: 'Trailhead' })
     .bindPopup(`<b>Trailhead</b><br>${t.head[0].toFixed(5)}, ${t.head[1].toFixed(5)}`).addTo(S.dMap);
+  S.campLayer = L.layerGroup(); S.campMarkers = new Map();
+  (t.camps || []).forEach(c => {
+    const am = campAmenities(c);
+    const m = L.marker(c.p, { icon: L.divIcon({ className: '', html: TENT_SVG, iconSize: [26, 24], iconAnchor: [13, 22], popupAnchor: [0, -20] }), title: campName(c) })
+      .bindPopup(`<b>${esc(campName(c))}</b><br>${esc(CAMP_TYPES[c.kind])}${c.atM != null ? ' · mile ' + mi(c.atM).toFixed(1) : ''}${am.length ? '<br>' + esc(am.join(' · ')) : ''}<br>${c.p[0].toFixed(5)}, ${c.p[1].toFixed(5)}`);
+    m.addTo(S.campLayer); S.campMarkers.set(c.id, m);
+  });
+  if (S.trip === 'back') S.campLayer.addTo(S.dMap);
   setTimeout(() => { S.dMap.invalidateSize(); S.dMap.fitBounds(t.bbox, { padding: [30, 30] }); }, 30);
 }
 function setDetailLayer(k) {
@@ -777,6 +1051,7 @@ async function loadDetailElev(t) {
     const parts = sampleTrail(t, 100);
     const e = await elevFor(parts.flatMap(p => p.pts));
     t.profile = applyElev(t, parts, e);
+    updateSaved(t.id, x => { x.trail.elev = t.elev; });
     if (S.sel === t) { renderStats(); renderGear(); drawProfile(); }
     render(false);
   } catch {
@@ -817,8 +1092,9 @@ function downloadGpx() {
   const miles = mileMarks(t).map(([p, n]) => `<wpt lat="${p[0].toFixed(6)}" lon="${p[1].toFixed(6)}"><name>Mile ${n}</name></wpt>`).join('\n');
   const gpx = `<?xml version="1.0" encoding="UTF-8"?>
 <gpx version="1.1" creator="Switchback trail finder" xmlns="http://www.topografix.com/GPX/1/1">
-<metadata><name>${x(t.name)}</name><desc>${x((t.park ? t.park + ', ' : '') + S.state.name)}. Data © OpenStreetMap contributors.</desc></metadata>
+<metadata><name>${x(t.name)}</name><desc>${x((t.park ? t.park + ', ' : '') + stOf(t).name)}. Data © OpenStreetMap contributors.</desc></metadata>
 <wpt lat="${t.head[0].toFixed(6)}" lon="${t.head[1].toFixed(6)}"><name>Trailhead</name></wpt>
+${(t.camps || []).map(c => `<wpt lat="${c.p[0].toFixed(6)}" lon="${c.p[1].toFixed(6)}"><name>${x(campName(c))}</name><desc>${x(CAMP_TYPES[c.kind])}</desc><sym>Campground</sym></wpt>`).join('\n')}
 ${miles}
 <trk><name>${x(t.name)}</name><src>OpenStreetMap ${x(t.osm)}</src>
 ${segs}
@@ -888,6 +1164,12 @@ async function renderMapCanvas(t, key) {
   { const [x, y] = P(t.head);
     g.beginPath(); g.arc(x, y, 26, 0, 7); g.fillStyle = '#2b8a3e'; g.fill(); g.lineWidth = 5; g.strokeStyle = '#fff'; g.stroke();
     g.fillStyle = '#fff'; g.font = '700 20px Inter, sans-serif'; g.fillText('TH', x, y + 1); }
+  for (const cp of t.camps || []) {
+    const [x, y] = P(cp.p);
+    g.beginPath(); g.moveTo(x, y - 22); g.lineTo(x + 20, y + 14); g.lineTo(x - 20, y + 14); g.closePath();
+    g.fillStyle = '#e8742a'; g.fill(); g.lineWidth = 4; g.strokeStyle = '#fff'; g.stroke();
+    g.beginPath(); g.moveTo(x, y - 4); g.lineTo(x + 7, y + 14); g.lineTo(x - 7, y + 14); g.closePath(); g.fillStyle = '#fff'; g.fill();
+  }
   // north arrow
   { const x = W - 80, y = TOP + 90;
     g.fillStyle = 'rgba(255,255,255,.9)'; g.beginPath(); g.arc(x, y, 52, 0, 7); g.fill();
@@ -911,7 +1193,7 @@ async function renderMapCanvas(t, key) {
   g.font = `700 ${t.name.length > 34 ? 60 : 76}px "Barlow Condensed", "Arial Narrow", sans-serif`;
   g.fillText(t.name, 50, 100, W - 100);
   g.fillStyle = '#cfdcd3'; g.font = '500 28px Inter, sans-serif';
-  g.fillText([t.park, S.state.name].filter(Boolean).join(' · '), 50, 146, W - 100);
+  g.fillText([t.park, stOf(t).name].filter(Boolean).join(' · '), 50, 146, W - 100);
   const gft = gainFt(t);
   const facts = [`${fmtMi(t.rtM)} ${t.loop ? 'loop' : 'round trip'}`, gft != null ? `${gft.toLocaleString()} ft climb` : null, difficulty(t), `~${fmtHrs(hours(t))} hiking`, t.elev ? `high point ${t.elev.hiFt.toLocaleString()} ft` : null].filter(Boolean).join('   ·   ');
   g.fillStyle = '#fff'; g.font = '600 28px Inter, sans-serif'; g.fillText(facts, 50, 196, W - 100);
@@ -919,9 +1201,9 @@ async function renderMapCanvas(t, key) {
   const fy = TOP + MH;
   g.fillStyle = '#fff'; g.fillRect(0, fy, W, BOT);
   g.fillStyle = '#17211b'; g.font = '600 22px Inter, sans-serif';
-  g.fillText(`Trailhead: ${t.head[0].toFixed(5)}, ${t.head[1].toFixed(5)}    Numbered circles = miles from trailhead along the main route    Emergency: 911`, 40, fy + 44, W - 80);
+  g.fillText(`Trailhead: ${t.head[0].toFixed(5)}, ${t.head[1].toFixed(5)}    Numbered circles = miles from trailhead${(t.camps || []).length ? '    Orange tents = campsites' : ''}    Emergency: 911`, 40, fy + 44, W - 80);
   g.fillStyle = '#5a665e'; g.font = '400 18px Inter, sans-serif';
-  g.fillText(`${c.plain}. Made ${new Date().toLocaleDateString()} with Switchback. Estimates only: confirm closures, permits and conditions at ${S.state.site}`, 40, fy + 86, W - 80);
+  g.fillText(`${c.plain}. Made ${new Date().toLocaleDateString()} with Switchback. Estimates only: confirm closures, permits and conditions at ${stOf(t).site}`, 40, fy + 86, W - 80);
   g.fillText('Carry a compass and know how to use it. Trails may be rerouted since this map was made.', 40, fy + 116, W - 80);
   return cv;
 }
@@ -956,14 +1238,17 @@ async function printSheet() {
     const groups = GROUP_ORDER.filter(g => items.some(i => i.grp === g));
     $('#printSheet').innerHTML = `<img alt="Map of ${esc(t.name)}" src="${cv.toDataURL('image/png')}">
       <h2>${esc(t.name)}: ${S.trip === 'day' ? 'day hike' : 'backpacking'} packing list</h2>
-      <p>${esc([t.park, S.state.name].filter(Boolean).join(', '))} · ${fmtMi(t.rtM)} ${t.loop ? 'loop' : 'round trip'} · ${difficulty(t)} · Trailhead ${t.head[0].toFixed(5)}, ${t.head[1].toFixed(5)}</p>
+      <p>${esc([t.park, stOf(t).name].filter(Boolean).join(', '))} · ${fmtMi(t.rtM)} ${t.loop ? 'loop' : 'round trip'} · ${difficulty(t)} · Trailhead ${t.head[0].toFixed(5)}, ${t.head[1].toFixed(5)}</p>
       <div class="cols">${groups.map(g => `<h4>${esc(g)}</h4><ul>${items.filter(i => i.grp === g).map(i => `<li>${esc(i.label)}</li>`).join('')}</ul>`).join('')}</div>
-      <p>Official info: ${esc(S.state.site)}</p>`;
+      ${S.trip === 'back' && (t.camps || []).length ? `<h4>Campsites near the trail</h4><ul>${t.camps.map(c => `<li>${esc(campName(c))}${c.atM != null ? ' (mile ' + mi(c.atM).toFixed(1) + ')' : ''}: ${c.p[0].toFixed(5)}, ${c.p[1].toFixed(5)}</li>`).join('')}</ul>` : ''}
+      <p>Official info: ${esc(stOf(t).site)}</p>`;
     msg.textContent = '';
     const img = $('#printSheet img');
     await (img.decode ? img.decode().catch(() => {}) : Promise.resolve());
     window.print();
   } catch (e) { msg.textContent = e.message; }
 }
+
+syncSaved();
 
 }
