@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Switchback: find hikes in any state</title>
+<meta name="description" content="Search day hikes and backpacking trips in all 50 U.S. states. Filter by difficulty, length and distance from a city, then download a printable map and GPX for the trail.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=Inter:wght@400;500;600;700&display=swap">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+
+<header class="hero">
+  <svg class="ridges" viewBox="0 0 1440 320" preserveAspectRatio="none" aria-hidden="true">
+    <path d="M0 210 L120 150 L210 190 L330 95 L450 175 L560 120 L690 200 L800 110 L930 170 L1040 80 L1170 165 L1290 120 L1440 180 L1440 320 L0 320Z" fill="#2c5240"/>
+    <path d="M0 250 L90 215 L200 245 L310 190 L420 240 L540 200 L660 255 L780 205 L900 245 L1010 195 L1130 240 L1250 210 L1350 240 L1440 220 L1440 320 L0 320Z" fill="#244535"/>
+    <path d="M0 290 L140 262 L260 285 L400 255 L520 282 L650 262 L790 290 L930 260 L1060 285 L1200 262 L1330 282 L1440 268 L1440 320 L0 320Z" fill="var(--bg)"/>
+  </svg>
+  <div class="wrap hero-in">
+    <a class="brand" href="./">Switchback</a>
+    <h1>Find your next hike, in any state</h1>
+    <p class="lede">Pick a state and a starting city. Every trail links back to that state's official parks site, with a packing list for a day hike or a backpacking trip and a map you can take offline.</p>
+
+    <form id="search" class="search" autocomplete="off">
+      <label class="f-state">State
+        <select id="state" required></select>
+      </label>
+      <label class="f-city">Starting city
+        <input id="city" type="text" placeholder="City or town">
+      </label>
+      <label class="f-radius">Search within <output id="radiusOut" for="radius">25 mi</output>
+        <input id="radius" type="range" min="5" max="60" step="5" value="25">
+      </label>
+      <div class="f-btns">
+        <button type="submit" class="primary" id="go">Find hikes</button>
+        <button type="button" class="ghost" id="locate">Use my location</button>
+      </div>
+    </form>
+    <div class="status" id="status" role="status" aria-live="polite"></div>
+  </div>
+</header>
+
+<main id="results" class="wrap" hidden>
+  <div class="bar filters" id="filters">
+    <fieldset class="diffs">
+      <legend>Difficulty</legend>
+      <label class="chip d-Easy"><input type="checkbox" value="Easy" checked> Easy</label>
+      <label class="chip d-Moderate"><input type="checkbox" value="Moderate" checked> Moderate</label>
+      <label class="chip d-Hard"><input type="checkbox" value="Hard" checked> Hard</label>
+      <label class="chip d-Strenuous"><input type="checkbox" value="Strenuous" checked> Strenuous</label>
+    </fieldset>
+    <label class="rng">Length <output id="lenOut">Any</output>
+      <span class="dual">
+        <input id="minLen" type="range" min="0" max="40" step="1" value="0" aria-label="Minimum round-trip miles">
+        <input id="maxLen" type="range" min="1" max="50" step="1" value="50" aria-label="Maximum round-trip miles">
+      </span>
+    </label>
+    <label class="rng">Distance from start <output id="distOut">25 mi</output>
+      <input id="maxDist" type="range" min="1" max="25" step="1" value="25">
+    </label>
+    <label class="tog"><input id="stateOnly" type="checkbox"> State parks &amp; forests only</label>
+    <label class="txt">Trail name <input id="q" type="search" placeholder="Search names"></label>
+    <label class="txt">Sort
+      <select id="sort">
+        <option value="dist">Closest first</option>
+        <option value="len">Shortest first</option>
+        <option value="lenD">Longest first</option>
+        <option value="diff">Easiest first</option>
+        <option value="name">Name</option>
+      </select>
+    </label>
+    <button type="button" class="link" id="reset">Reset</button>
+  </div>
+
+  <div class="layout">
+    <section class="list">
+      <div class="tabs" role="tablist">
+        <button role="tab" id="tab-day" data-tab="day" aria-selected="true">Day hikes <b id="nDay">0</b></button>
+        <button role="tab" id="tab-back" data-tab="back" aria-selected="false">Backpacking <b id="nBack">0</b></button>
+      </div>
+      <p class="tabnote" id="tabNote"></p>
+      <ol class="cards" id="cards"></ol>
+      <button type="button" class="ghost more" id="more" hidden>Show more trails</button>
+    </section>
+    <section class="overview">
+      <div id="map" aria-label="Map of trails"></div>
+      <p class="legend">
+        <span><i class="sw d-Easy"></i>Easy</span>
+        <span><i class="sw d-Moderate"></i>Moderate</span>
+        <span><i class="sw d-Hard"></i>Hard</span>
+        <span><i class="sw d-Strenuous"></i>Strenuous</span>
+      </p>
+    </section>
+  </div>
+</main>
+
+<section class="intro wrap" id="intro">
+  <ol class="steps">
+    <li><b>Search</b><span>Choose a state and city. Trails are pulled live from OpenStreetMap, and each one is matched to the park it sits in.</span></li>
+    <li><b>Filter</b><span>Narrow by difficulty, round-trip length and straight-line distance from your city. Day hikes and backpacking trips get separate lists.</span></li>
+    <li><b>Go</b><span>Open a trail for its interactive map, elevation profile and packing list, then download a printable map and GPX for use on the trail.</span></li>
+  </ol>
+  <details class="sites">
+    <summary>Official state park websites</summary>
+    <ul id="siteList"></ul>
+  </details>
+</section>
+
+<dialog id="detail" aria-labelledby="dTitle"></dialog>
+<div id="printSheet"></div>
+
+<footer class="foot">
+  <div class="wrap">
+    <p>Trail data © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>. Elevation from <a href="https://open-meteo.com/">Open-Meteo</a>. Maps from OpenTopoMap, OpenStreetMap and Esri. Lengths, climbs, difficulty and times are estimates. Check the state's official site for closures, permits and current conditions before you go.</p>
+  </div>
+</footer>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="js/states.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>
